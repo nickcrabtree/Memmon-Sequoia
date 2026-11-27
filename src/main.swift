@@ -12,6 +12,149 @@ typealias DisplaySig = String
 
 typealias SpaceId = WinNum  // see NSWindow.windowNumber (Int)
 
+// MARK: - Named layouts
+struct NamedWindow: Codable, Equatable {
+  let appIdentifier: String  // bundle identifier, or app name when unavailable
+  let title: String
+  let order: Int
+  var frame: CGRect
+}
+
+struct NamedLayout: Codable, Equatable {
+  let name: String
+  let savedAt: Date
+  let signature: DisplaySig
+  let windows: [NamedWindow]
+}
+
+/// Live indices, in saved-window order; nil means there is no partner.
+func matchNamedWindows(_ saved: [NamedWindow], _ live: [NamedWindow]) -> [Int?] {
+  var matches = [Int?](repeating: nil, count: saved.count)
+  var available = Set(live.indices)
+  // Stable tie-break by array index, including for duplicate titles and order values.
+  let savedOrder = saved.indices.sorted { (saved[$0].order, $0) < (saved[$1].order, $1) }
+  let liveOrder = live.indices.sorted { (live[$0].order, $0) < (live[$1].order, $1) }
+  // Reserve ALL exact titles before fallback can consume another saved window's partner.
+  for s in savedOrder where !saved[s].title.isEmpty {
+    if let l = liveOrder.first(where: {
+      available.contains($0) && live[$0].appIdentifier == saved[s].appIdentifier
+        && live[$0].title == saved[s].title
+    }) {
+      matches[s] = l
+      available.remove(l)
+    }
+  }
+  for s in savedOrder where matches[s] == nil {
+    if let l = liveOrder.first(where: {
+      available.contains($0) && live[$0].appIdentifier == saved[s].appIdentifier
+    }) {
+      matches[s] = l
+      available.remove(l)
+    }
+  }
+  return matches
+}
+
+func translatedNamedWindows(_ layout: NamedLayout, to signature: DisplaySig) -> [NamedWindow]? {
+  guard validNamedSignature(layout.signature), validNamedSignature(signature) else { return nil }
+  if layout.signature == signature { return layout.windows }
+  guard let mapping = mapDisplays(sigDisplays(layout.signature), sigDisplays(signature)) else {
+    return nil
+  }
+  return layout.windows.map {
+    var window = $0
+    window.frame = translateFrame(window.frame, mapping)
+    return window
+  }
+}
+
+private func validNamedSignature(_ signature: DisplaySig) -> Bool {
+  let displays = sigDisplays(signature)
+  return !displays.isEmpty && displays.count == signature.split(separator: "\n").count
+    && Set(displays.map { $0.uuid }).count == displays.count
+    && displays.allSatisfy {
+      !$0.uuid.isEmpty && $0.bounds.origin.x.isFinite && $0.bounds.origin.y.isFinite
+        && $0.bounds.width.isFinite && $0.bounds.height.isFinite
+        && $0.bounds.width > 0 && $0.bounds.height > 0
+    }
+}
+
+final class NamedLayoutStore {
+  let url: URL
+  let log: (String) -> Void
+  private var writesBlocked = true  // must load (or preserve a bad file) before the first write
+
+  enum StoreError: Error { case invalidContents, unpreservedFile }
+
+  init(url: URL, log: @escaping (String) -> Void) {
+    self.url = url
+    self.log = log
+  }
+
+  func load() -> [NamedLayout] {
+    writesBlocked = true
+    do {
+      let layouts = try JSONDecoder().decode([NamedLayout].self, from: Data(contentsOf: url))
+      try validate(layouts)
+      writesBlocked = false
+      return layouts
+    } catch {
+      let error = error as NSError
+      if error.domain == NSCocoaErrorDomain && error.code == NSFileReadNoSuchFileError {
+        writesBlocked = false
+        return []
+      }
+      log("Named layouts load failed: \(url.path): \(error)")
+      let date = DateFormatter()
+      date.locale = Locale(identifier: "en_US_POSIX")
+      date.dateFormat = "yyyy-MM-dd_HH-mm-ss-SSS"
+      let backup = url.appendingPathExtension(
+        "unreadable-\(date.string(from: Date()))-\(UUID().uuidString)")
+      do {
+        try FileManager.default.moveItem(at: url, to: backup)
+        writesBlocked = false
+        log("Named layouts preserved unreadable file at \(backup.path)")
+      } catch {
+        // Keep the original in place and refuse writes if preserving it failed.
+        log("Named layouts writes disabled: cannot preserve \(url.path): \(error)")
+      }
+      return []
+    }
+  }
+
+  private func validate(_ layouts: [NamedLayout]) throws {
+    guard Set(layouts.map { $0.name }).count == layouts.count,
+      layouts.allSatisfy({ layout in
+        !layout.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+          && layout.savedAt.timeIntervalSince1970.isFinite && validNamedSignature(layout.signature)
+          && layout.windows.allSatisfy {
+            !$0.appIdentifier.isEmpty && $0.order >= 0
+              && $0.frame.origin.x.isFinite && $0.frame.origin.y.isFinite
+              && $0.frame.width.isFinite && $0.frame.height.isFinite
+              && $0.frame.width > 0 && $0.frame.height > 0
+          }
+      })
+    else { throw StoreError.invalidContents }
+  }
+
+  func write(_ layouts: [NamedLayout]) throws {
+    guard !writesBlocked else { throw StoreError.unpreservedFile }
+    try validate(layouts)
+    let encoder = JSONEncoder()
+    encoder.outputFormatting = [.prettyPrinted]
+    let data = try encoder.encode(layouts)
+    let folder = url.deletingLastPathComponent()
+    try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+    let temporary = folder.appendingPathComponent(".named-layouts-\(UUID().uuidString).tmp")
+    defer { try? FileManager.default.removeItem(at: temporary) }
+    try data.write(to: temporary, options: .withoutOverwriting)
+    // POSIX rename atomically replaces an existing file on this same filesystem.
+    guard rename(temporary.path, url.path) == 0 else {
+      throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+    }
+  }
+}
+
 // The window number (CGWindowID) behind an AX window element. Private, but long-stable HIServices API.
 @_silgen_name("_AXUIElementGetWindow")
 func _AXUIElementGetWindow(_ element: AXUIElement, _ wid: UnsafeMutablePointer<CGWindowID>)
@@ -542,6 +685,104 @@ func runSelfTest() -> Bool {
     "reconnect flap (2026-11-25 20:57): the 3-display layout survives", frames(replay[lab26]),
     frames(good25))
 
+  func named(_ title: String, _ order: Int, app: String = "com.example.editor") -> NamedWindow {
+    NamedWindow(appIdentifier: app, title: title, order: order, frame: small)
+  }
+  expect(
+    "named: exact titles win before any order fallback",
+    matchNamedWindows(
+      [named("changed", 0), named("keep", 1)],
+      [named("keep", 0), named("other", 1), named("extra", 2)]), [1, 0])
+  expect(
+    "named: fallback pairs remaining windows in app order",
+    matchNamedWindows(
+      [named("old second", 1), named("old first", 0)],
+      [named("new second", 1), named("new first", 0)]), [0, 1])
+  expect(
+    "named: duplicate titles use order and never reuse a live window",
+    matchNamedWindows(
+      [named("same", 1), named("same", 0), named("same", 2)],
+      [named("same", 1), named("same", 0)]), [0, 1, nil])
+  expect(
+    "named: fewer live windows skips unmatched saved windows",
+    matchNamedWindows(
+      [named("one", 0), named("two", 1), named("three", 2)],
+      [named("three", 0)]), [nil, nil, 0])
+  expect(
+    "named: app not running cannot match another app's title",
+    matchNamedWindows([named("one", 0)], [named("one", 0, app: "other.app")]), [nil])
+  expect(
+    "named: app name fallback and empty titles match by order",
+    matchNamedWindows(
+      [named("", 0, app: "Editor")],
+      [named("new", 0, app: "Editor")]), [0])
+  let namedLayout = NamedLayout(
+    name: "Desk", savedAt: Date(timeIntervalSince1970: 1),
+    signature: lab, windows: [named("one", 0)])
+  expect(
+    "named: same arrangement keeps frames",
+    translatedNamedWindows(namedLayout, to: lab)?.first?.frame, small)
+  expect(
+    "named: another arrangement uses borrowed-layout translation",
+    translatedNamedWindows(namedLayout, to: labOld)?.first?.frame, moved(small, lab, labOld))
+  expect(
+    "named: incompatible arrangement restores nothing",
+    translatedNamedWindows(namedLayout, to: la), nil)
+  expect(
+    "named: malformed signature restores nothing",
+    translatedNamedWindows(namedLayout, to: "bad signature"), nil)
+
+  // Isolated persistence fixtures: never read or write the user's Application Support file.
+  let fixture = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent(
+    "memmon-named-tests-\(UUID().uuidString)", isDirectory: true)
+  do {
+    try FileManager.default.createDirectory(at: fixture, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: fixture) }
+    let file = fixture.appendingPathComponent("Memmon/named_layouts.json")
+    var messages: [String] = []
+    let store = NamedLayoutStore(url: file, log: { messages.append($0) })
+    expect("named store: missing file loads empty", store.load(), [])
+    try store.write([namedLayout])
+    expect(
+      "named store: JSON survives restart",
+      NamedLayoutStore(url: file, log: { messages.append($0) }).load(), [namedLayout])
+    let second = NamedLayout(
+      name: "Travel", savedAt: Date(timeIntervalSince1970: 2),
+      signature: l, windows: [named("two", 0, app: "Editor")])
+    try store.write([namedLayout, second])
+    expect("named store: multiple saves survive replacement", store.load(), [namedLayout, second])
+    try store.write([second])
+    expect("named store: deletion survives restart", store.load(), [second])
+    try store.write([])
+    expect("named store: deleting last save persists empty list", store.load(), [])
+    let broken = Data("invalid JSON".utf8)
+    try broken.write(to: file)
+    expect("named store: corrupt file loads empty", store.load(), [])
+    let backups = try FileManager.default.contentsOfDirectory(
+      at: file.deletingLastPathComponent(), includingPropertiesForKeys: nil)
+    let backup = backups.first { $0.lastPathComponent.hasPrefix("named_layouts.json.unreadable-") }
+    expect(
+      "named store: corrupt bytes preserved in dated backup",
+      backup.flatMap { try? Data(contentsOf: $0) }, broken)
+    expect(
+      "named store: corrupt file logged", messages.contains { $0.contains("load failed") }, true)
+    try store.write([namedLayout])
+    expect("named store: usable after corrupt file preserved", store.load(), [namedLayout])
+    // A directory at the file path is unreadable as JSON and must be preserved too.
+    let unreadable = fixture.appendingPathComponent("unreadable.json")
+    try FileManager.default.createDirectory(at: unreadable, withIntermediateDirectories: true)
+    let blocked = NamedLayoutStore(url: unreadable, log: { messages.append($0) })
+    expect("named store: unreadable file handled", blocked.load(), [])
+    let preserved = try FileManager.default.contentsOfDirectory(
+      at: fixture, includingPropertiesForKeys: nil)
+    expect(
+      "named store: unreadable path preserved",
+      preserved.contains { $0.lastPathComponent.hasPrefix("unreadable.json.unreadable-") }, true)
+  } catch {
+    failures += 1
+    print("FAIL named store: \(error)")
+  }
+
   print(failures == 0 ? "self-test passed" : "self-test FAILED (\(failures))")
   return failures == 0
 }
@@ -549,6 +790,13 @@ func runSelfTest() -> Bool {
 @available(macOS 10.12, *)
 class AppDelegate: NSObject, NSApplicationDelegate {
   private var statusItem: NSStatusItem!
+  private var namedLayouts: [NamedLayout] = []
+  private let restoreNamedMenu = NSMenu(title: "Restore Named Layout")
+  private let deleteNamedMenu = NSMenu(title: "Delete Named Layout")
+  private lazy var namedStore = NamedLayoutStore(
+    url: FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(
+      "Library/Application Support/Memmon/named_layouts.json"),
+    log: { [weak self] in self?.log($0) })
   private var numScreens: Int = NSScreen.screens.count
   private var currentSig: DisplaySig = ""
   private var state: [DisplaySig: WinConf] = [:]  // [display-signature: [pid: [windows]]]
@@ -684,6 +932,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
   func applicationDidFinishLaunching(_ aNotification: Notification) {
     // Ensure file logging exists even when launched from Finder / at login.
     self.setupLogging()
+    self.namedLayouts = self.namedStore.load()
     self.currentSig = self.displaySignature()
     self.lastStableSig = self.currentSig
     log(
@@ -775,6 +1024,16 @@ class AppDelegate: NSObject, NSApplicationDelegate {
       withTitle: "Restore Saved Layout", action: #selector(self.menuRestoreLayout),
       keyEquivalent: "r")
     restoreItem.target = self
+    let saveAsItem = menu.addItem(
+      withTitle: "Save Layout As...", action: #selector(self.menuSaveLayoutAs), keyEquivalent: "")
+    saveAsItem.target = self
+    let restoreNamedItem = menu.addItem(
+      withTitle: "Restore Named Layout", action: nil, keyEquivalent: "")
+    restoreNamedItem.submenu = self.restoreNamedMenu
+    let deleteNamedItem = menu.addItem(
+      withTitle: "Delete Named Layout", action: nil, keyEquivalent: "")
+    deleteNamedItem.submenu = self.deleteNamedMenu
+    self.refreshNamedMenus()
     menu.addItem(NSMenuItem.separator())
     let hideItem = menu.addItem(
       withTitle: "Hide Status Icon", action: #selector(self.enableInvisbleMode), keyEquivalent: "")
@@ -788,6 +1047,180 @@ class AppDelegate: NSObject, NSApplicationDelegate {
   }
 
   // MARK: - Menu Actions
+  private func refreshNamedMenus() {
+    self.restoreNamedMenu.removeAllItems()
+    self.deleteNamedMenu.removeAllItems()
+    let newest = self.namedLayouts.sorted {
+      $0.savedAt == $1.savedAt ? $0.name < $1.name : $0.savedAt > $1.savedAt
+    }
+    for layout in newest {
+      let restore = self.restoreNamedMenu.addItem(
+        withTitle: layout.name, action: #selector(self.menuRestoreNamedLayout(_:)),
+        keyEquivalent: "")
+      restore.target = self
+      restore.representedObject = layout.name
+      let delete = self.deleteNamedMenu.addItem(
+        withTitle: layout.name, action: #selector(self.menuDeleteNamedLayout(_:)), keyEquivalent: ""
+      )
+      delete.target = self
+      delete.representedObject = layout.name
+    }
+    if newest.isEmpty {
+      self.restoreNamedMenu.addItem(withTitle: "No Named Layouts", action: nil, keyEquivalent: "")
+      self.deleteNamedMenu.addItem(withTitle: "No Named Layouts", action: nil, keyEquivalent: "")
+    }
+  }
+
+  /// Capture the same normal windows and per-app activity order used by automatic saves.
+  /// PIDs and window numbers are transient restore targets only; neither is persisted.
+  private func namedWindowSnapshot(requireAccessible: Bool = false) -> [(
+    window: NamedWindow, pid: AppPID, number: WinNum
+  )] {
+    let snapshot = self.getState()
+    let info = CGWindowListCopyWindowInfo(.optionAll, kCGNullWindowID) as? [[String: Any]] ?? []
+    var titles: [WinNum: String] = [:]
+    for entry in info {
+      if let number = entry[kCGWindowNumber as String] as? WinNum,
+        let title = entry[kCGWindowName as String] as? String, !title.isEmpty
+      {
+        titles[number] = title
+      }
+    }
+    var result: [(window: NamedWindow, pid: AppPID, number: WinNum)] = []
+    var appOrders: [String: Int] = [:]
+    for pid in snapshot.keys.sorted() {
+      guard let app = NSRunningApplication(processIdentifier: pid),
+        let identifier = app.bundleIdentifier ?? app.localizedName, !identifier.isEmpty
+      else {
+        log("Named capture skipped pid=\(pid): no bundle identifier or app name")
+        continue
+      }
+      let accessible = self.axWinList(pid)
+      for (number, frame) in snapshot[pid] ?? [] where !frame.isEmpty {
+        let element = accessible.first { $0.0 == number }?.1
+        if requireAccessible && element == nil { continue }
+        var title = titles[number] ?? ""
+        if title.isEmpty, let element {
+          var value: CFTypeRef?
+          if AXUIElementCopyAttributeValue(element, kAXTitleAttribute as CFString, &value)
+            == .success
+          {
+            title = value as? String ?? ""
+          }
+        }
+        let order = appOrders[identifier, default: 0]
+        appOrders[identifier] = order + 1
+        result.append(
+          (
+            NamedWindow(appIdentifier: identifier, title: title, order: order, frame: frame),
+            pid, number
+          ))
+      }
+    }
+    return result
+  }
+
+  private func writeNamedLayouts(_ layouts: [NamedLayout]) -> Bool {
+    do {
+      try self.namedStore.write(layouts)
+      self.namedLayouts = layouts
+      self.refreshNamedMenus()
+      return true
+    } catch {
+      log("Named layouts write failed: \(error)")
+      let alert = NSAlert()
+      alert.messageText = "Could not update named layouts"
+      alert.informativeText =
+        "Your named layouts have not been changed. \(error.localizedDescription)"
+      alert.runModal()
+      return false
+    }
+  }
+
+  @objc private func menuSaveLayoutAs() {
+    // Capture before the naming dialog changes focus and therefore activity order.
+    let signature = self.displaySignature()
+    let windows = self.namedWindowSnapshot().map { $0.window }
+    let alert = NSAlert()
+    alert.messageText = "Save Layout As..."
+    alert.informativeText = "Enter a name for this window layout."
+    let field = NSTextField(frame: NSRect(x: 0, y: 0, width: 300, height: 24))
+    alert.accessoryView = field
+    alert.addButton(withTitle: "Save")
+    alert.addButton(withTitle: "Cancel")
+    alert.window.initialFirstResponder = field
+    NSApp.activate(ignoringOtherApps: true)
+    guard alert.runModal() == .alertFirstButtonReturn else { return }
+    let name = field.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !name.isEmpty else {
+      let warning = NSAlert()
+      warning.messageText = "A layout name is required"
+      warning.runModal()
+      return
+    }
+    if self.namedLayouts.contains(where: { $0.name == name }) {
+      let replace = NSAlert()
+      replace.messageText = "Replace “\(name)”?"
+      replace.informativeText = "The existing named layout will be replaced with these windows."
+      replace.addButton(withTitle: "Replace")
+      replace.addButton(withTitle: "Cancel")
+      guard replace.runModal() == .alertFirstButtonReturn else { return }
+    }
+    let layout = NamedLayout(name: name, savedAt: Date(), signature: signature, windows: windows)
+    let updated = self.namedLayouts.filter { $0.name != name } + [layout]
+    if self.writeNamedLayouts(updated) {
+      log("Named save: name=\(name) windows=\(windows.count) sig=\(signature)")
+    }
+  }
+
+  @objc private func menuRestoreNamedLayout(_ sender: NSMenuItem) {
+    guard let name = sender.representedObject as? String,
+      let layout = self.namedLayouts.first(where: { $0.name == name })
+    else { return }
+    let signature = self.displaySignature()
+    guard let windows = translatedNamedWindows(layout, to: signature) else {
+      log(
+        "Named restore: name=\(name) matched=0 skipped=\(layout.windows.count): displays cannot map one-to-one by size; savedSig=\(layout.signature) currentSig=\(signature)"
+      )
+      return
+    }
+    guard AXIsProcessTrusted(), !self.screenLocked else {
+      log(
+        "Named restore: name=\(name) matched=0 skipped=\(windows.count): Accessibility unavailable or screen locked"
+      )
+      return
+    }
+    let live = self.namedWindowSnapshot(requireAccessible: true)
+    let matches = matchNamedWindows(windows, live.map { $0.window })
+    var targets: WinConf = [:]
+    var skipped = 0
+    for (index, match) in matches.enumerated() {
+      guard let match else {
+        skipped += 1
+        log(
+          "Named restore skipped: name=\(name) app=\(windows[index].appIdentifier) title=\(windows[index].title) order=\(windows[index].order): no live window"
+        )
+        continue
+      }
+      let target = live[match]
+      targets[target.pid, default: []].append((target.number, windows[index].frame))
+    }
+    var total = AXSetResult()
+    for (pid, frames) in targets { total.add(self.setWindowSizes(pid, frames)) }
+    log(
+      "Named restore: name=\(name) matched=\(windows.count - skipped - total.skipped) skipped=\(skipped + total.skipped) moved=\(total.moved) differs=\(total.differs) failed=\(total.failed)"
+    )
+  }
+
+  @objc private func menuDeleteNamedLayout(_ sender: NSMenuItem) {
+    guard let name = sender.representedObject as? String,
+      self.namedLayouts.contains(where: { $0.name == name })
+    else { return }
+    if self.writeNamedLayouts(self.namedLayouts.filter { $0.name != name }) {
+      log("Named delete: name=\(name)")
+    }
+  }
+
   @objc private func menuSaveLayout() {
     let sig = self.displaySignature()
     let snap = self.getState()

@@ -18,7 +18,8 @@ oriented quickly and what was learned after `WARP.md` was written.
 - Log: `~/Library/Logs/Memmon/memmon.log`. Display signatures span several lines;
   `rg -v '^[0-9A-F]{8}-' memmon.log | tail -80` gives one line per event. To see a full
   event with its signature lines, `awk '/<start time>/,/<end time>/' memmon.log`.
-- Layouts live in memory only. A restart forgets every layout.
+- Automatic layouts and Save Current Layout live in memory only. Named saves (2026-11-27) survive a restart
+  in `~/Library/Application Support/Memmon/named_layouts.json`; menu and matching details are in WARP.md.
 - Killing the running app: `pgrep -fl Memmon.app`, then `kill <that pid>`. Never `pkill`
   or `killall` (global policy).
 

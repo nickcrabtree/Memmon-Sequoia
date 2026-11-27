@@ -181,6 +181,17 @@ The UI for Memmon is intentionally minimal and consists solely of a menu bar ite
 The AppDelegate constructs an NSStatusItem, sets its image according to the selected style, and attaches an NSMenu with:
 - A title item showing the current version string.
 - Save Current Layout and Restore Saved Layout, which act on the current display signature; a manual restore runs even when layoutDirty is clear.
+- Named saves (2026-11-27): Save Layout As... asks for a name and confirms replacement of an existing name.
+  Restore Named Layout and Delete Named Layout list saves newest first. Named saves survive restarts in
+  `~/Library/Application Support/Memmon/named_layouts.json`; writes use a temporary file in the same folder and
+  an atomic rename. Unreadable or corrupt files are logged and renamed with a dated suffix in that folder;
+  if preservation fails, writes are disabled and the original is left untouched.
+  Windows match by bundle identifier (app name as fallback), exact title first, then remaining windows in
+  per-app activity order. Duplicate titles use that order; missing windows are logged and skipped, and extra
+  live windows stay alone. Order fallback is best effort when titles have changed. A different display
+  arrangement uses the existing borrowed-layout translation; incompatible displays restore nothing.
+  Named restores apply to currently accessible normal windows and log matched/skipped counts and AX outcomes.
+  Named saves are independent of the existing automatic and manual Save Current Layout/Restore Saved Layout state.
 - An item to hide the status icon (enableInvisbleMode), which drops the reference to the status item.
 - A Quit item wired to NSApp.terminate.
 
@@ -212,7 +223,8 @@ Start here when Memmon misbehaves. Everything below was established on 2026-10-0
 - Source: ~/code/Memmon-Sequoia, a clone of github.com/nickcrabtree/Memmon-Sequoia (public fork of relikd/Memmon), branch main. The former working copy ~/soft/Memmon no longer exists; shell history that mentions it (~/.directory_history/Users/nickc/soft/Memmon/history) refers to this repository.
 - Installed app: /Applications/Memmon.app. The build number (CFBundleVersion) is the git commit count at build time, so `git rev-list --count HEAD` tells you whether the installed build matches HEAD. A build made from uncommitted changes carries the count of the commit below it.
 - Log: ~/Library/Logs/Memmon/memmon.log (rotated to memmon.log.1 at 5 MiB). Every launch writes a "Logging started" line with version, build, pid and axTrusted.
-- Layouts are held in memory only. Restarting Memmon forgets them all; it relearns each arrangement as it sees it.
+- Automatic layouts and Save Current Layout are held in memory only. Restarting Memmon forgets those layouts;
+  named saves persist on disk (see Status bar icon and menu).
 
 ### Deploy a new build
 
