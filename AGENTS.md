@@ -71,6 +71,37 @@ the display change. Fixed by rejecting any snapshot with a window off every disp
 signature (`windowsOffDisplays`, self-tested). The "set ok but readback=" log form is what
 exposed this: the set calls succeeded and macOS clamped the frames to the menu bar.
 
+## Reconnect flap stores the collapsed layout (established 2026-11-26)
+
+Symptom: after disconnecting and later reconnecting the externals, windows stayed on the laptop screen.
+What overwrote the 3-display layout, from the log:
+
+1. 16:56:47 the laptop and one external appeared (1 to 2); on unlock at 16:56:49 the 2-display restore put
+   every window at laptop positions (for example Calendar 3440 at (465,291 1330x952), Chrome 14540 1477 wide).
+2. 16:56:50.5 the third display arrived (2 to 3); 16:56:52.196 it went again for a moment (3 to 2), and
+   "Preserved last stable snapshot" stored the 2 s timer's snapshot as the 3-display layout (apps=14). That
+   snapshot had been taken under the 3-display signature after step 1, with every window still on the laptop;
+   it passes `windowsOffDisplays` because the laptop is a display of that signature.
+3. 16:56:55 the 3-display restore applied exactly the step 1 frames (Calendar (465,291 1330x952), Chrome 1477
+   wide; at 16:15:20 they were (3,39 1840x1202) and 1803 wide), so the layout was captured after 16:56:49, and
+   the step 2 preserve is the only write to it in that interval. 16:58:09 the settle save stored it again.
+
+A "Preserved" entry for the 3-display signature, with no other write to it before the next restore, also
+preceded a 3-display restore of laptop-only frames on 2026-11-24 08:09:03 and 17:38:50 and on 2026-11-25
+20:57:00. The 2026-11-25 case had no 2-display restore at all (macOS had simply left the windows on the
+laptop), so step 1 is not needed for the failure. 2026-11-23 17:21 also restored laptop-only frames, but its
+preserve named the 2-display signature; its cause was not checked. Whether the earlier writes that day (16:14:36 "Will
+sleep" save and 16:14:37 preserve, both under the 3-display signature while locked) also stored collapsed
+frames is unproven: step 2 replaced them before anything read them.
+
+Fixed 2026-11-26: `layoutWriteGate` refuses an automatic write (the preserve on display removal and every
+`saveState`: sleep, settle and post-unlock saves) when every window of the capture is on one display of a
+multi-display signature and a window open in both was stored on another display. The preserve is the one
+proven path; gating `saveState` (sleep, settle and post-unlock saves) is preventive (the 16:58:09 settle save
+only re-stored frames already collapsed, which the gate allows). Logged as "Preserve refused
+..." and "Auto save refused ...". Manual save is not gated, so a deliberate all-on-one-display arrangement
+with externals connected must be saved from the menu. Self-tests replay both flaps. Not yet exercised live.
+
 ## Comparison case that worked
 
 On 2026-10-11 at 09:13 a reopen produced a second screen-parameters change 3 s after the

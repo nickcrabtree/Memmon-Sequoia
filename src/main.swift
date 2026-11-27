@@ -135,6 +135,49 @@ func windowsOffDisplays(_ snap: WinConf, _ displays: [DisplayFrame], baseline: W
   return off
 }
 
+// MARK: - Collapsed captures
+// When displays go away, or before macOS has put windows back on displays that have just arrived, every window
+// sits on one display. A capture taken then passes windowsOffDisplays (that display belongs to the signature),
+// so on its own it would replace a good layout (2026-11-26: a 3 -> 2 flap during reconnect stored the
+// all-on-the-laptop snapshot as the 3-display layout).
+
+enum LayoutWrite: Equatable {
+  case write
+  /// Windows the stored layout has on another display than the one the capture put everything on.
+  case refuse(windows: [WinNum])
+}
+
+/// Whether a capture taken automatically may replace the stored layout of its signature. Refused when the
+/// signature has several displays, every window of the capture is on one of them, and some window open in both
+/// was stored on another. Windows stored but no longer open are not evidence (layouts keep closed windows).
+/// A manual save is never gated: the user may really want everything on one display.
+func layoutWriteGate(capture: WinConf, stored: WinConf?, displays: [DisplayFrame]) -> LayoutWrite {
+  guard displays.count > 1, let stored else { return .write }
+  // The display holding most of a frame; nil for placeholders and frames off every display.
+  func home(_ rect: CGRect) -> Int? {
+    if rect.isEmpty { return nil }
+    var best: (idx: Int, area: CGFloat)?
+    for (idx, d) in displays.enumerated() {
+      let i = d.bounds.intersection(rect)
+      if i.isNull || i.isEmpty { continue }
+      let area = i.width * i.height
+      if best == nil || area > best!.area { best = (idx, area) }
+    }
+    return best?.idx
+  }
+  let captured = capture.values.joined().compactMap { w in home(w.1).map { (w.0, $0) } }
+  let homes = Set(captured.map { $0.1 })
+  guard homes.count == 1, let only = homes.first else { return .write }
+  var storedHome: [WinNum: Int] = [:]
+  for (winNum, rect) in stored.values.joined() {
+    if let h = home(rect) { storedHome[winNum] = h }
+  }
+  let moved = captured.compactMap { w in
+    storedHome[w.0].flatMap { $0 != only ? w.0 : nil }
+  }
+  return moved.isEmpty ? .write : .refuse(windows: moved.sorted())
+}
+
 /// Pair every display of a saved configuration with a display of the current one.
 /// nil unless each display finds a partner of its own size.
 func mapDisplays(_ saved: [DisplayFrame], _ current: [DisplayFrame]) -> [(
@@ -396,6 +439,108 @@ func runSelfTest() -> Bool {
   expect(
     "with no baseline every off-screen window counts",
     windowsOffDisplays(parked, threeDisplays, baseline: nil), [900])
+
+  // A capture with every window collapsed onto one display must not replace a layout that used the others.
+  // Frames from the 2026-11-26 log: 08:03 restore (good) and 16:56:49 two-display restore (collapsed).
+  let lab26 = l + "\n4989187D:-1049,-2160-3840x2160\n94593581:2791,-2160-3840x2160"
+  let la26 = l + "\n94593581:-925,-2160-3840x2160"
+  let good26: WinConf = [
+    1: [
+      (127, CGRect(x: 3881, y: -2160, width: 1206, height: 1792)),
+      (126, CGRect(x: -135, y: -2160, width: 1220, height: 1796)),
+    ],
+    2: [(3440, CGRect(x: -407, y: -1511, width: 1840, height: 1202))],
+    3: [(19507, CGRect(x: 382, y: 39, width: 1400, height: 1053))],
+    4: [(14540, CGRect(x: 4128, y: -2160, width: 1416, height: 2129))],
+  ]
+  let collapsed26: WinConf = [
+    1: [
+      (127, CGRect(x: 586, y: 39, width: 1206, height: 1200)),
+      (126, CGRect(x: 700, y: 39, width: 1220, height: 1200)),
+    ],
+    2: [(3440, CGRect(x: 465, y: 291, width: 1330, height: 952))],
+    3: [(19507, CGRect(x: 382, y: 39, width: 1400, height: 1053))],
+    4: [(14540, CGRect(x: 117, y: 39, width: 1477, height: 1204))],
+  ]
+  func frames(_ c: WinConf?) -> [String] {
+    return (c ?? [:]).flatMap { pid, wins in wins.map { "\(pid) \($0.0) \(fmt($0.1))" } }.sorted()
+  }
+  let d26 = sigDisplays(lab26)
+  expect(
+    "collapsed capture passes the mid-transition check (why it was stored)",
+    windowsOffDisplays(collapsed26, d26), [])
+  expect(
+    "collapsed capture may not replace a layout that used the externals",
+    layoutWriteGate(capture: collapsed26, stored: good26, displays: d26),
+    LayoutWrite.refuse(windows: [126, 127, 3440, 14540]))
+  expect(
+    "capture on several displays replaces the layout",
+    layoutWriteGate(capture: good26, stored: collapsed26, displays: d26), LayoutWrite.write)
+  expect(
+    "settle save after a good restore writes",
+    layoutWriteGate(capture: good26, stored: good26, displays: d26), LayoutWrite.write)
+  expect(
+    "collapsed capture over a collapsed layout writes (nothing to lose)",
+    layoutWriteGate(capture: collapsed26, stored: collapsed26, displays: d26), LayoutWrite.write)
+  expect(
+    "no stored layout: write",
+    layoutWriteGate(capture: collapsed26, stored: nil, displays: d26), LayoutWrite.write)
+  expect(
+    "empty capture: write", layoutWriteGate(capture: [:], stored: good26, displays: d26),
+    LayoutWrite.write)
+  expect(
+    "single-display signature: write",
+    layoutWriteGate(capture: collapsed26, stored: good26, displays: sigDisplays(l)),
+    LayoutWrite.write)
+  expect(
+    "a stored window that is no longer open does not block the write",
+    layoutWriteGate(
+      capture: [3: [(19507, CGRect(x: 382, y: 39, width: 1400, height: 1053))]],
+      stored: [
+        3: [(19507, CGRect(x: 382, y: 39, width: 1400, height: 1053))],
+        9: [(555, CGRect(x: 3000, y: -2000, width: 800, height: 600))],
+      ], displays: d26), LayoutWrite.write)
+  expect(
+    "collapse onto one external is refused too",
+    layoutWriteGate(
+      capture: [1: [(127, CGRect(x: 3000, y: -2000, width: 1206, height: 1200))]],
+      stored: [1: [(127, CGRect(x: 100, y: 39, width: 1206, height: 1200))]], displays: d26),
+    LayoutWrite.refuse(windows: [127]))
+
+  // Replay of the 2026-11-26 16:56 reconnect, using the same calls as the app's preserve on display removal.
+  var replay: [DisplaySig: WinConf] = [lab26: good26]
+  var lastStable: (sig: DisplaySig, snap: WinConf) = ("", [:])
+  func snapshotTick(_ sig: DisplaySig, _ snap: WinConf) {  // the 2 s timer
+    let baseline = lastStable.sig == sig ? lastStable.snap : nil
+    if windowsOffDisplays(snap, sigDisplays(sig), baseline: baseline).isEmpty {
+      lastStable = (sig, snap)
+    }
+  }
+  // applicationDidChangeScreenParameters with newCount < oldCount
+  func displaysRemoved(_ oldSig: DisplaySig) {
+    guard lastStable.sig == oldSig, !lastStable.snap.isEmpty else { return }
+    let gate = layoutWriteGate(
+      capture: lastStable.snap, stored: replay[oldSig], displays: sigDisplays(oldSig))
+    if gate == .write {
+      replay[oldSig] = lastStable.snap
+    }
+  }
+  snapshotTick(la26, collapsed26)  // 16:56:49 two-display restore has put the windows on the laptop
+  snapshotTick(lab26, collapsed26)  // 16:56:50.5 third display arrives; windows not yet placed
+  displaysRemoved(lab26)  // 16:56:52.196 3 -> 2 flap
+  expect(
+    "reconnect flap (2026-11-26 16:56): the 3-display layout survives", frames(replay[lab26]),
+    frames(good26))
+  // 2026-11-25 20:57: same flap with no two-display restore; macOS had left the windows on the laptop.
+  let good25: WinConf = [5: [(1650, CGRect(x: 2830, y: -2160, width: 1038, height: 1840))]]
+  let collapsed25: WinConf = [5: [(1650, CGRect(x: 138, y: 59, width: 1038, height: 1184))]]
+  replay = [lab26: good25]
+  lastStable = ("", [:])
+  snapshotTick(lab26, collapsed25)
+  displaysRemoved(lab26)
+  expect(
+    "reconnect flap (2026-11-25 20:57): the 3-display layout survives", frames(replay[lab26]),
+    frames(good25))
 
   print(failures == 0 ? "self-test passed" : "self-test FAILED (\(failures))")
   return failures == 0
@@ -685,16 +830,23 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     )
 
     // If the computed signature does not reflect the observed screen count, emit diagnostic details.
-    let sigDisplays = newSig.split(separator: "\n".first!).count
-    if sigDisplays != newCount {
+    let sigDisplayCount = newSig.split(separator: "\n".first!).count
+    if sigDisplayCount != newCount {
       log(
-        "Warning: signature display count mismatch: screens=\(newCount) sigDisplays=\(sigDisplays) \(self.displayDebugSummary())"
+        "Warning: signature display count mismatch: screens=\(newCount) sigDisplays=\(sigDisplayCount) \(self.displayDebugSummary())"
       )
     }
 
     // If displays were removed, macOS may already have collapsed windows; keep last stable snapshot for oldSig.
     if newCount < oldCount {
-      if self.lastStableSig == oldSig && !self.lastStableState.isEmpty {
+      if self.lastStableSig == oldSig && !self.lastStableState.isEmpty,
+        case .refuse(let moved) = layoutWriteGate(
+          capture: self.lastStableState, stored: self.state[oldSig], displays: sigDisplays(oldSig))
+      {
+        log(
+          "Preserve refused for removed config sig=\(oldSig): last snapshot (\(self.logDF.string(from: self.lastStableAt))) has every window on one display; keeping stored layout, which has winNums=\(moved) on other displays"
+        )
+      } else if self.lastStableSig == oldSig && !self.lastStableState.isEmpty {
         self.state[oldSig] = self.lastStableState
         self.stateSavedAt[oldSig] = Date()
         log(
@@ -785,8 +937,9 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     case .save:
       self.deferredSavePending = false
       let sig = self.displaySignature()
-      self.saveState(for: sig)
-      log("Postponed auto save done after unlock: sig=\(sig)")
+      if self.saveState(for: sig) {
+        log("Postponed auto save done after unlock: sig=\(sig)")
+      }
     case .none:
       break
     }
@@ -818,8 +971,9 @@ class AppDelegate: NSObject, NSApplicationDelegate {
       }
       self.deferredSavePending = false
       let sig = self.displaySignature()
-      self.saveState(for: sig)
-      self.log("Deferred auto save after settle: sig=\(sig) layoutDirty=\(self.layoutDirty)")
+      if self.saveState(for: sig) {
+        self.log("Deferred auto save after settle: sig=\(sig) layoutDirty=\(self.layoutDirty)")
+      }
     }
   }
 
@@ -1027,11 +1181,22 @@ class AppDelegate: NSObject, NSApplicationDelegate {
   }
 
   // MARK: - Save State (CGWindow)
-  private func saveState(for sig: DisplaySig) {
+  /// Returns false if the capture was refused (see layoutWriteGate) and the stored layout kept.
+  @discardableResult
+  private func saveState(for sig: DisplaySig) -> Bool {
     // Only update the layout for the specific signature (do NOT update other configs).
     let newState = self.getState()
+    if case .refuse(let moved) = layoutWriteGate(
+      capture: newState, stored: self.state[sig], displays: sigDisplays(sig))
+    {
+      log(
+        "Auto save refused: sig=\(sig) apps=\(newState.count): every window is on one display; keeping stored layout, which has winNums=\(moved) on other displays"
+      )
+      return false
+    }
     self.mergeState(for: sig, newState: newState)
     log("Auto save: sig=\(sig) apps=\(newState.count)")
+    return true
   }
 
   private func mergeState(for sig: DisplaySig, newState: WinConf) {
